@@ -142,6 +142,11 @@ func (e *engine) handler() http.Handler {
 		// tile service must not die on a config save.
 		if rebind && os.Getenv("AMBILIGHT_SUPERVISOR") == "1" {
 			http.NewResponseController(w).Flush()
+			// Persist pending /api/config changes before dying: the
+			// one-second save loop may not have run yet, and exiting
+			// without saving would silently revert them on restart.
+			// Only the setup file is written by setSetup above.
+			e.saveIfDirty()
 			os.Exit(0)
 		}
 	})

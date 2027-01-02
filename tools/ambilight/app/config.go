@@ -122,24 +122,57 @@ func (c config) validate() error {
 	if c.WLEDPort < 1 || c.WLEDPort > 65535 {
 		errs = append(errs, errors.New("wledPort must be 1..65535"))
 	}
-	if c.WLEDIP != "" {
-		// The udp4 WLED dial resolves hostnames too; accept an IPv4 literal
-		// or a plain hostname, reject IPv6 and anything weird.
-		if ip := net.ParseIP(c.WLEDIP); ip == nil || ip.To4() == nil {
-			hostnameOk := c.WLEDIP != "" && c.WLEDIP[len(c.WLEDIP)-1] != '.' &&
-				c.WLEDIP[0] != '-' && c.WLEDIP[len(c.WLEDIP)-1] != '-' &&
-				strings.IndexFunc(c.WLEDIP, func(r rune) bool {
-					return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '.')
-				}) == -1
-			if !hostnameOk {
-				errs = append(errs, errors.New("wledIp must be an IPv4 address or a hostname"))
-			}
-		}
+	if c.WLEDIP != "" && !validWLEDHost(c.WLEDIP) {
+		errs = append(errs, errors.New("wledIp must be an IPv4 address or a hostname"))
 	}
 	if c.SerialPath != "" && !strings.HasPrefix(c.SerialPath, "/dev/") {
 		errs = append(errs, errors.New("serialPath must be under /dev"))
 	}
 	return errors.Join(errs...)
+}
+
+// validWLEDHost reports whether s is a dotted IPv4 literal or a plain
+// hostname, the two forms the udp4 WLED dial can resolve. A digits-and-dots
+// string that is not a valid IPv4 address (999.1.1.1, 192.168.1, a 12-digit
+// padded address) is a mistyped address, not a hostname: it must be refused
+// rather than handed to the resolver as a shorthand. IPv6 literals are
+// refused too, including v4-mapped forms like ::ffff:192.168.1.1 whose
+// To4() is non-nil but which the udp4 dial cannot use as written.
+func validWLEDHost(s string) bool {
+	if ip := net.ParseIP(s); ip != nil {
+		return ip.To4() != nil && !strings.Contains(s, ":")
+	}
+	if len(s) == 0 || len(s) > 253 {
+		return false
+	}
+	numeric, lastNumeric := true, true
+	for i := 0; i < len(s); i++ {
+		if (s[i] < '0' || s[i] > '9') && s[i] != '.' {
+			numeric = false
+		}
+	}
+	if numeric {
+		return false
+	}
+	labels := strings.Split(s, ".")
+	for _, l := range labels {
+		if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(l); i++ {
+			c := l[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	last := labels[len(labels)-1]
+	for i := 0; i < len(last); i++ {
+		if last[i] < '0' || last[i] > '9' {
+			lastNumeric = false
+		}
+	}
+	return !lastNumeric
 }
 
 func (c config) total() (n int) {

@@ -30,6 +30,16 @@ static void stop_capture(int signal_number) {
     stopping = 1;
 }
 
+/* Pace the loop to about 20 FPS from the start of this iteration. Used for
+ * successful frames and for failed captures alike, so a failing capture
+ * retries at frame rate instead of hot-looping at 100% CPU (plus one log
+ * line per iteration). */
+static void pace_frame(struct timespec start) {
+    start.tv_nsec += 50000000;
+    if (start.tv_nsec >= 1000000000) { start.tv_nsec -= 1000000000; ++start.tv_sec; }
+    while (!stopping && clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &start, NULL) == EINTR) {}
+}
+
 /* Resolve a vendor DSO: try LD_LIBRARY_PATH dirs first, then common paths. */
 static void *dlopen_vendor(const char *name) {
     void *h = dlopen(name, RTLD_LAZY | RTLD_GLOBAL);
@@ -170,39 +180,39 @@ int main(int argc, char **argv) {
     size_t rgbbytes = (size_t)fw * fh * 3;
     unsigned char *rgbbuf = malloc(rgbbytes);
     if (!rgbbuf) { fprintf(stderr, "out of memory\n"); return 1; }
-    for (uint64_t frame = 0; !stopping && (!have_frames || frame < frames); ++frame) {
+    /* The frame budget (--stream N) counts frames actually sent, not
+     * attempts: failed captures before the first good frame are retried
+     * (paced, see pace_frame) without eating into it. */
+    int attempted = 0;
+    while (!stopping && (!have_frames || sent < frames)) {
         struct timespec start, end;
         clock_gettime(CLOCK_MONOTONIC, &start);
-        if (frame) {
+        if (attempted) {
             status = available(ctype);
-            if (status) { fprintf(stderr, "availability_status=%d\n", status); break; }
+            if (status) {
+                fprintf(stderr, "availability_status=%d\n", status);
+                if (sent) status = 3; /* fresh process recovers at once */
+                break;
+            }
         }
+        attempted = 1;
         request.width = fw; request.height = fh;
         memset(request.pixels, 0, rgbbytes / 3 * 4);
         status = get_frame(ctype, &request);
         clock_gettime(CLOCK_MONOTONIC, &end);
         double elapsed = (end.tv_sec - start.tv_sec) * 1000.0 + (end.tv_nsec - start.tv_nsec) / 1e6;
-        total_ms += elapsed;
         if (!stream || status) fprintf(stderr, "capture_status=%d dimensions=%ux%u elapsed_ms=%.2f\n", status, request.width, request.height, elapsed);
-        if (stream) {
-            /* A frame that arrives in the wrong size is unusable for the
-             * engine, but on some firmwares the dimensions reported while
-             * streaming differ from the probed ones; keep retrying until at
-             * least one good frame went out, then treat it as fatal. */
-            if (status) {
-                if (sent) { status = 3; break; }
-                /* No frame has gone out yet: pace the retry like a normal
-                 * frame instead of hot-looping on a failing capture (100%
-                 * CPU plus a log line per iteration). */
-                start.tv_nsec += 50000000;
-                if (start.tv_nsec >= 1000000000) { start.tv_nsec -= 1000000000; ++start.tv_sec; }
-                while (!stopping && clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &start, NULL) == EINTR) {}
-                continue;
-            }
-        } else if (status || request.width != fw || request.height != fh) {
-            status = 1;
-            break;
+        if (status || request.width != fw || request.height != fh) {
+            /* A frame in the wrong size is unusable too: its rows have a
+             * different stride, so reading it as fw x fh would send a
+             * garbled picture. Retry (paced) until one good frame went
+             * out, then treat it as fatal like any other failure. */
+            if (!stream) { if (!status) status = 1; break; }
+            if (sent) { status = 3; break; }
+            pace_frame(start);
+            continue;
         }
+        total_ms += elapsed;
         const unsigned char *pixels = request.pixels;
         unsigned alpha = 0;
         for (unsigned px = 0; px < fw * fh; ++px) {
@@ -211,17 +221,19 @@ int main(int argc, char **argv) {
             rgbbuf[3*px] = r; rgbbuf[3*px+1] = g; rgbbuf[3*px+2] = b;
             alpha += pixels[4*px+3] != 0;
         }
-        if (!alpha) { fprintf(stderr, "capture returned no valid alpha samples\n"); status = 1; break; }
+        if (!alpha) {
+            fprintf(stderr, "capture returned no valid alpha samples\n");
+            if (stream && sent) status = 3; else status = 1;
+            break;
+        }
         if (stream && (fwrite(rgbbuf, 1, rgbbytes, output) != rgbbytes || fflush(output))) { status = 1; break; }
         ++sent;
         if (!stream) { printf("valid_alpha_samples=%u\n", alpha); break; }
-        start.tv_nsec += 50000000;
-        if (start.tv_nsec >= 1000000000) { start.tv_nsec -= 1000000000; ++start.tv_sec; }
-        while (!stopping && clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &start, NULL) == EINTR) {}
+        pace_frame(start);
     }
     clock_gettime(CLOCK_MONOTONIC, &finish);
     double seconds = finish.tv_sec - begin.tv_sec + (finish.tv_nsec - begin.tv_nsec) / 1e9;
-    if (sent) fprintf(stderr, "frames=%" PRIu64 " average_capture_ms=%.2f fps=%.2f\n", sent, total_ms / sent, sent / seconds);
+    if (sent) fprintf(stderr, "frames=%" PRIu64 " average_capture_ms=%.2f fps=%.2f\n", sent, total_ms / sent, seconds > 0 ? sent / seconds : 0);
     free(request.pixels);
     free(rgbbuf);
     if (output) fclose(output);

@@ -70,6 +70,44 @@ command= sides=()
 die() { echo "tv-deploy.sh: $*" >&2; exit 1; }
 usage() { sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
+is_uint() { case "$1" in ''|*[!0-9]*) return 1;; esac; }
+
+# Dotted quad check, then leading zeros stripped (092 -> 92): the Go app's
+# parser rejects leading zeros, and config_json() splices $DEST into JSON
+# verbatim, so an unnormalised or non-numeric value must never reach it
+# (--port abc would otherwise write invalid JSON and the app would
+# silently fall back to its serial defaults, losing the deployment).
+valid_ipv4() {
+    case "$1" in *[!0-9.]*|'') return 1;; esac
+    local o1 o2 o3 o4 rest o
+    IFS=. read -r o1 o2 o3 o4 rest <<< "$1"
+    [ -z "${rest:-}" ] || return 1
+    for o in "$o1" "$o2" "$o3" "$o4"; do
+        is_uint "$o" && [ ${#o} -le 3 ] && [ $((10#$o)) -le 255 ] || return 1
+    done
+}
+normalize_ipv4() {
+    local o1 o2 o3 o4
+    IFS=. read -r o1 o2 o3 o4 <<< "$1"
+    echo "$((10#$o1)).$((10#$o2)).$((10#$o3)).$((10#$o4))"
+}
+# Same shape of hostname the app accepts (app/config.go validWLEDHost):
+# labels of letters/digits/hyphens, and a digits-and-dots string is a
+# mistyped IP, not a hostname.
+valid_hostname() {
+    local h=$1 label last
+    case "$h" in ''|.*|*.|*..*|*[!A-Za-z0-9.-]*) return 1;; esac
+    [ ${#h} -le 253 ] || return 1
+    case "$h" in *[!0-9.]*) ;; *) return 1;; esac
+    last=${h##*.}
+    case "$last" in ''|*[!0-9]*) ;; *) return 1;; esac
+    while [ -n "$h" ]; do
+        case "$h" in *.*) label=${h%%.*}; h=${h#*.} ;; *) label=$h; h="" ;; esac
+        [ -n "$label" ] && [ ${#label} -le 63 ] || return 1
+        case "$label" in -*|*-) return 1;; esac
+    done
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
     --help|-h) usage 0 ;;
@@ -106,7 +144,37 @@ case "$command" in
     [ -n "$DEST" ] || die "--dest (DEST) is required for a deployment"
     [ ${#sides[@]} -eq 4 ] || die "need four side counts: TOP RIGHT BOTTOM LEFT (see --help)"
     for n in "${sides[@]}"; do case "$n" in ''|*[!0-9]*) die "side count '$n' is not a number";; esac; done
+    for i in 0 1 2 3; do sides[$i]=$((10#${sides[$i]})); done # JSON has no octal: 08 must not reach config_json
     [ "$((sides[0]+sides[1]+sides[2]+sides[3]))" -gt 0 ] || die "the four sides add up to zero LEDs"
+    # Everything spliced into the generated config.json / run.sh below is
+    # validated (and normalised) here, on the host, before anything is
+    # uploaded: a bad value would otherwise produce invalid JSON, a
+    # supervisor loop dying on a usage error every two seconds, or a
+    # silently wrong capture size.
+    is_uint "$PORT" && [ $((10#$PORT)) -ge 1 ] && [ $((10#$PORT)) -le 65535 ] || die "--port must be 1..65535"
+    PORT=$((10#$PORT))
+    is_uint "$SSH_PORT" && [ $((10#$SSH_PORT)) -ge 1 ] && [ $((10#$SSH_PORT)) -le 65535 ] || die "--ssh-port must be 1..65535"
+    SSH_PORT=$((10#$SSH_PORT))
+    is_uint "$OFFSET" && [ $((10#$OFFSET)) -le 490 ] || die "--offset must be 0..490"
+    OFFSET=$((10#$OFFSET))
+    case "$GAMMA" in ''|*[!0-9.]*|.*|*.|*.*.*) die "--gamma must be a number such as 1.5";; esac
+    awk -v g="$GAMMA" 'BEGIN { exit !(g > 0 && g <= 4) }' || die "--gamma must be > 0 and <= 4"
+    case "$CAPTURE_SIZE" in *x*) ;; *) die "--size must be WxH, e.g. 160x90";; esac
+    cw=${CAPTURE_SIZE%%x*} ch=${CAPTURE_SIZE#*x}
+    is_uint "$cw" && is_uint "$ch" || die "--size must be WxH with numeric sides"
+    [ $((10#$cw)) -ge 1 ] && [ $((10#$ch)) -ge 1 ] || die "--size sides must be at least 1"
+    # hui-capture writes into a fixed 8 MiB BGRA buffer (4 bytes/pixel).
+    [ $((10#$cw * 10#$ch)) -le 2097152 ] || die "--size $CAPTURE_SIZE exceeds the capture buffer (max 2097152 pixels)"
+    CAPTURE_SIZE="$((10#$cw))x$((10#$ch))"
+    if valid_ipv4 "$DEST"; then
+        DEST=$(normalize_ipv4 "$DEST")
+    elif [ "$RUN_MODE" = app ] && valid_hostname "$DEST"; then
+        : # the Go app resolves hostnames; the renderer does not
+    elif [ "$RUN_MODE" = renderer ]; then
+        die "--dest must be an IPv4 address for --run-mode renderer"
+    else
+        die "--dest must be an IPv4 address or a hostname"
+    fi
     ;;
 esac
 [ -f "$KEY" ] || die "SSH key not found: $KEY (set --key or KEY)"
@@ -190,12 +258,18 @@ while :; do
     [ -f \$APP/disabled ] && { sleep 5; continue; }
     case \$MODE in
     renderer)
-        \$APP/hui-capture $AUTO_ARGS --stream 0 2>> \$LOG | \$APP/alvidaa-ambilight --raw $w $h ${sides[0]} ${sides[1]} ${sides[2]} ${sides[3]} \$DEST \$PORT --offset $OFFSET $rev --gamma $GAMMA 2>> \$LOG
+        # The pipeline breaks after the | operator, which sh allows across
+        # a newline. No backslash continuations here: this text is expanded
+        # through an unquoted heredoc, where a trailing backslash is eaten
+        # or doubled depending on the shell, mangling the generated script.
+        \$APP/hui-capture $AUTO_ARGS --stream 0 2>> \$LOG |
+            \$APP/alvidaa-ambilight --raw $w $h ${sides[0]} ${sides[1]} ${sides[2]} ${sides[3]} \$DEST \$PORT --offset $OFFSET $rev --gamma $GAMMA 2>> \$LOG
         echo "renderer pipeline exited, restarting" >> \$LOG
         ;;
     app)
-        BIND=\$([ -f \$APP/config.bind ] && \$B cat \$APP/config.bind || echo 0.0.0.0)
-        AMBILIGHT_SUPERVISOR=1 \$APP/ambilight-app-arm --addr \$BIND:8871 --config \$APP/config.json --capture \$APP/hui-capture --capture-args "$AUTO_ARGS" >> \$LOG 2>&1
+        BIND=\$([ -f \$APP/config.bind ] && \$B cat \$APP/config.bind)
+        [ -n "\$BIND" ] || BIND=0.0.0.0
+        AMBILIGHT_SUPERVISOR=1 \$APP/ambilight-app-arm --addr "\$BIND:8871" --config \$APP/config.json --capture \$APP/hui-capture --capture-args "$AUTO_ARGS" >> \$LOG 2>&1
         [ \$? -ne 0 ] && \$APP/ambilight-app-arm --addr 127.0.0.1:8871 --config \$APP/config.json --capture \$APP/hui-capture --capture-args "$AUTO_ARGS" >> \$LOG 2>&1
         echo "app exited, restarting" >> \$LOG
         ;;

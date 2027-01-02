@@ -69,6 +69,21 @@ install)
     if [ ! -s "$out/hui-capture" ] && [ ! -s "$out/hui-capabilities" ]; then
         echo "missing $out/hui-capture and $out/hui-capabilities (see README.md)" >&2; exit 1
     fi
+    # Host prerequisites first: edit_tiles needs python3 on this host, and it
+    # runs only after the service was stopped and the hook planted, so a
+    # missing tool must be found now, not mid-install.
+    for tool in python3 md5sum; do
+        command -v "$tool" >/dev/null || { echo "missing host tool: $tool" >&2; exit 1; }
+    done
+    # Probe the TV's assets dir now and check the host-side icon while
+    # nothing has been changed yet. Checking the icon only at upload time
+    # would leave a half-finished install behind (service already stopped,
+    # binaries already uploaded) on a TV that has the dir but no icon.
+    assets_on_tv=0
+    if "$tv" "[ -d /APPS/alvidaa/directfb/assets ]"; then
+        assets_on_tv=1
+        [ -s "$out/app_tile_ambilight.rgba" ] || { echo "missing $out/app_tile_ambilight.rgba (see README.md)" >&2; exit 1; }
+    fi
     NT="$repo/tools/launcher-host/never-touch.cjs" node -e \
         'for(const p of process.argv.slice(1))require(process.env.NT).assertSafe(p)' "$D/ambilight-app" "$ICON" "$APPS" "$HOOK"
     # Portable: any rooted VIDAA TV with the tvtools BusyBox and the boot hook.
@@ -83,11 +98,11 @@ install)
     put "$out/audio-levels" $D/audio-levels 755
     put "$here/service/run" $D/service/run 755
     put "$here/service/finish" $D/service/finish 755
-    # The assets dir lives on the TV, so it must be probed there, not on this
-    # host ([ -d /APPS/... ] here would almost always be false and quietly
-    # skip the icon). The icon file itself is a host-side build artefact.
-    if "$tv" "[ -d /APPS/alvidaa/directfb/assets ]"; then
-        [ -s "$out/app_tile_ambilight.rgba" ] || { echo "missing $out/app_tile_ambilight.rgba (see README.md)" >&2; exit 1; }
+    # The assets dir lives on the TV, so it was probed there above, not on
+    # this host ([ -d /APPS/... ] here would almost always be false and
+    # quietly skip the icon). The icon file itself is a host-side artefact,
+    # already checked before anything was changed on the TV.
+    if [ "$assets_on_tv" = 1 ]; then
         put "$out/app_tile_ambilight.rgba" $ICON 644
     else
         echo "no DirectFB assets dir on this TV: skipping the tile icon" >&2

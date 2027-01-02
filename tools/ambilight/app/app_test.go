@@ -848,17 +848,30 @@ func TestWLEDOutput(t *testing.T) {
 
 // fakeLights records send/close order for the shutdown test.
 type fakeLights struct {
+	mu     sync.Mutex
 	events []string
 	frames [][]byte
 }
 
 func (f *fakeLights) send(colors []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.events = append(f.events, "send")
 	f.frames = append(f.frames, append([]byte(nil), colors...))
 	return nil
 }
 
-func (f *fakeLights) close() { f.events = append(f.events, "close") }
+func (f *fakeLights) close() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "close")
+}
+
+func (f *fakeLights) snapshot() ([]string, [][]byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.events...), f.frames
+}
 
 func TestShutdownSendsBlackBeforeClose(t *testing.T) {
 	e := newEngine(filepath.Join(t.TempDir(), "config.json"), nil, nil)
@@ -887,5 +900,68 @@ func TestShutdownSendsBlackBeforeClose(t *testing.T) {
 	}
 	if e.lights != nil {
 		t.Error("the output must be detached after shutdown")
+	}
+}
+
+func TestOutputSwitchSendsBlackBeforeClose(t *testing.T) {
+	e := newEngine(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+	f := &fakeLights{}
+	e.lights, e.lightsKey = f, e.outputKey()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.output(ctx); close(done) }()
+	time.Sleep(100 * time.Millisecond) // let output() settle on the fake
+	// Switching to a WLED output with no address yet makes the output key
+	// empty: the old board must still get its black frame before closing,
+	// or a serial strip stays lit at the last colour.
+	c := e.current()
+	c.Output, c.WLEDIP = "wled", ""
+	if err := e.set(c); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if events, _ := f.snapshot(); len(events) == 2 {
+			break
+		} else if time.Now().After(end) {
+			t.Fatalf("old output was not closed dark: events %v", events)
+		}
+	}
+	events, frames := f.snapshot()
+	if events[0] != "send" || events[1] != "close" {
+		t.Fatalf("switch events %v, want black frame sent before close", events)
+	}
+	// The current configuration at switch time is still the default ring.
+	if n := 3 * defaults().total(); len(frames[0]) != n || !bytes.Equal(frames[0], make([]byte, n)) {
+		t.Errorf("switch frame is %d bytes, want %d zero bytes", len(frames[0]), n)
+	}
+	cancel()
+	<-done
+}
+
+func TestWLEDHostValidation(t *testing.T) {
+	for _, ip := range []string{
+		"192.168.1.199", "10.0.0.1", "wled.local", "my-wled", "my-wled.lan",
+		"localhost", "wled-cam1.lan", "a.b-c.d",
+	} {
+		c := defaults()
+		c.WLEDIP = ip
+		if err := c.validate(); err != nil {
+			t.Errorf("WLED host %q must be accepted: %v", ip, err)
+		}
+	}
+	for _, ip := range []string{
+		"999.1.1.1",                                // octet over 255 is a mistyped IP, not a hostname
+		"192.168.1",                                // truncated IPv4: resolver shorthand must not win
+		"1.2.3.4.5",                                // five numeric labels are not a hostname either
+		"192168001199",                             // padded digits: the UI normalises, the file must not guess
+		"::1", "::ffff:192.168.1.1", "2001:db8::1", // IPv6, mapped or not
+		"a..b", ".wled.local", "wled.local.", "-wled", "wled-", "a.-b.lan",
+		"wled_host", "wled.123", "not an ip", "wled/local",
+	} {
+		c := defaults()
+		c.WLEDIP = ip
+		if err := c.validate(); err == nil {
+			t.Errorf("WLED host %q must be refused", ip)
+		}
 	}
 }

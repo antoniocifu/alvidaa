@@ -283,7 +283,9 @@ func (e *engine) takeLights() lights {
 	return out
 }
 
-// closeLights shuts the current output. Callers must not hold the lock.
+// closeLights shuts the current output without a final frame. It is only
+// for an output that just failed to send, where a black frame could not
+// get through either. Callers must not hold the lock.
 func (e *engine) closeLights() lights {
 	out := e.takeLights()
 	if out != nil {
@@ -296,22 +298,33 @@ func (e *engine) closeLights() lights {
 func (e *engine) output(ctx context.Context) {
 	var retry time.Time
 	refused := 0
+	lastLen := 0 // bytes in the last frame actually sent, for the black frame on close
+	// darkClose detaches the current output and sends it a black frame before
+	// closing: a closed serial port or UDP socket would silently drop the
+	// frame and leave the strip lit (a serial board forever, until power).
+	// The frame is sized to the larger of the last frame sent and the current
+	// configuration, so shrinking the strip to zero LEDs still turns the
+	// previously lit LEDs off. Callers must not hold the lock.
+	darkClose := func() {
+		out := e.takeLights()
+		if out == nil {
+			return
+		}
+		e.mu.Lock()
+		n := max(lastLen, 3*e.cfg.total())
+		e.mu.Unlock()
+		if n > 0 {
+			out.send(make([]byte, n))
+		}
+		out.close()
+		lastLen = 0
+	}
 	ticker := time.NewTicker(musicTick)
 	defer ticker.Stop()
 	for odd := false; ; odd = !odd {
 		select {
 		case <-ctx.Done():
-			// Send the black frame before closing: a closed serial port or
-			// UDP socket would silently drop it and leave the strip lit.
-			if out := e.takeLights(); out != nil {
-				e.mu.Lock()
-				n := e.cfg.total()
-				e.mu.Unlock()
-				if n > 0 {
-					out.send(make([]byte, 3*n))
-				}
-				out.close()
-			}
+			darkClose()
 			return
 		case <-ticker.C:
 		}
@@ -319,17 +332,19 @@ func (e *engine) output(ctx context.Context) {
 			continue
 		}
 		e.mu.Lock()
-		cfg, key := e.cfg, e.outputKey()
+		cfg, key, cur, curKey := e.cfg, e.outputKey(), e.lights, e.lightsKey
 		e.mu.Unlock()
 		if key == "" {
-			e.closeLights()
+			darkClose()
 			e.setBoard(false, "Choose an output below: a USB board or a WLED strip (its address)")
 			continue
 		}
-		if e.lights != nil && key != e.lightsKey {
-			e.closeLights()
+		if cur != nil && key != curKey {
+			// Switching outputs must turn the old strip off first.
+			darkClose()
+			cur = nil
 		}
-		if e.lights == nil && time.Now().After(retry) {
+		if cur == nil && time.Now().After(retry) {
 			retry = time.Now().Add(2 * time.Second)
 			switch {
 			case cfg.Output == "serial":
@@ -348,9 +363,20 @@ func (e *engine) output(ctx context.Context) {
 						return
 					}
 					nb.drain()
+					// The configuration may have changed during the wait:
+					// registering this board under the old key would drive
+					// the wrong output until the next tick replaced it.
+					e.mu.Lock()
+					nowKey := e.outputKey()
+					e.mu.Unlock()
+					if nowKey != key {
+						nb.close()
+						continue
+					}
 					e.mu.Lock()
 					e.lights, e.lightsKey = nb, key
 					e.mu.Unlock()
+					cur, curKey = nb, key
 					refused = 0
 					e.setBoard(true, "LED board connected")
 				}
@@ -361,24 +387,27 @@ func (e *engine) output(ctx context.Context) {
 					e.mu.Lock()
 					e.lights, e.lightsKey = w, key
 					e.mu.Unlock()
+					cur, curKey = w, key
 					e.setBoard(true, connectedMsg(key))
 				}
 			}
 		}
 		data, ok := e.step()
-		if e.lights == nil || !ok {
+		if cur == nil || !ok {
 			continue
 		}
-		switch err := e.lights.send(data); {
+		switch err := cur.send(data); {
 		case err == nil:
+			lastLen = len(data)
 			refused = 0
-			e.setBoard(true, connectedMsg(e.lightsKey))
+			e.setBoard(true, connectedMsg(curKey))
 		case errors.Is(err, errRefused):
 			if refused++; refused >= 5 {
 				e.setBoard(true, "The LED board refuses this number of LEDs. It needs the newer firmware")
 			}
 		default:
 			e.closeLights()
+			lastLen = 0
 			retry = time.Now().Add(time.Second)
 			log.Printf("output: %v", err)
 			e.setBoard(false, "The lights stopped answering")

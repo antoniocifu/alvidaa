@@ -68,33 +68,42 @@ const sideRow = i => ({name: SIDES[i], side: i, setup: true, dim: () => !config.
   help: 'Left/right or number keys: how many LEDs are on this side. OK: turn this side on or off. A side that is off still counts its LEDs.',
   text: () => `${config.sides[i].count} LEDs · ${config.sides[i].on ? 'On' : 'Off'}`,
   change: d => setCount(i, config.sides[i].count + d), ok: () => config.sides[i].on = !config.sides[i].on});
-// WLED IP: a flat digit string is inherently ambiguous (1921681199 alone
-// could be 192.168.119.9 or 192.168.1.199), so Right ends an octet while
-// typing. Without separators, fall back to a backtracking parse that
-// prefers 3-digit groups, skips groups over 255 instead of failing on the
-// first greedy choice, and normalises leading zeros away (192.168.001.199
-// would be rejected by the server's IPv4 check). Preferring 3 digits also
-// means the padded form works: 192168001199 -> 192.168.1.199.
+// WLED address: a flat digit string is inherently ambiguous (1921681199
+// alone could be 192.168.119.9 or 192.168.1.199), so an address is only
+// saved in a form whose grouping is unambiguous: a dotted quad (Right ends
+// an octet while typing, wherever the user presses it), the padded form
+// with exactly three digits per octet (192168001199 -> 192.168.1.199), or a
+// hostname. Anything else just stays in the preview: OK must never invent
+// an address the user did not mean. Leading zeros are normalised away
+// (192.168.001.199), which the server's IPv4 check would reject verbatim.
 let typedIp = '';
-const octets = digits => {
-  // Whatever the user typed: IP with dots, a hostname, or anything else.
-  // Only split into octets when there are dots; otherwise don't invent an
-  // address — the preview shows exactly what was typed and OK only saves
-  // something that parses as four 0-255 octets.
-  if (digits.includes('.')) {
-    const parts = digits.split('.');
-    if (parts.length !== 4 || parts.some(p => !/^\d{1,3}$/.test(p) || Number(p) > 255)) return null;
-    return parts.map(p => String(Number(p)));
-  }
-  return null;
+const octets = typed => {
+  const parts = typed.includes('.') && !/^\d+$/.test(typed) ? typed.split('.') :
+    (/^\d{12}$/.test(typed) ? [typed.slice(0, 3), typed.slice(3, 6), typed.slice(6, 9), typed.slice(9)] : null);
+  if (!parts || parts.length !== 4 || parts.some(p => !/^\d{1,3}$/.test(p) || Number(p) > 255)) return null;
+  return parts.map(p => String(Number(p)));
 };
+// Mirrors the server's hostname rules (config.go validWLEDHost): labels of
+// letters, digits and hyphens, no empty label, no numeric-only dotted form.
+const validHostname = h => h.length >= 1 && h.length <= 253 && !/^[\d.]+$/.test(h) &&
+  h.split('.').every(l => l.length >= 1 && l.length <= 63 && !l.startsWith('-') && !l.endsWith('-') &&
+    /^[A-Za-z0-9-]+$/.test(l)) && !/^\d+$/.test(h.split('.').pop());
 const ipPreview = () => typedIp ? (octets(typedIp) || [typedIp]).join('.') : config.wledIp ? config.wledIp + ':' + config.wledPort : 'Not set \u2014 type digits, OK saves';
 const commitIp = () => {
   if (!typedIp) return;
   const o = octets(typedIp);
-  if (o) { config.wledIp = o.join('.'); typedIp = ''; save(); } else render();
+  if (o) { config.wledIp = o.join('.'); typedIp = ''; save(); }
+  else if (validHostname(typedIp)) { config.wledIp = typedIp; typedIp = ''; save(); }
+  else render();
 };
-const typeIp = digit => { typedIp = typedIp + digit; if ((typedIp.match(/\d/g) || []).length > 12) typedIp = String(digit); render(); };
+const typeIp = digit => {
+  typedIp = typedIp + digit;
+  // A longer numeric entry starts a new address; a hostname being typed
+  // (letters present) must not be wiped by its digit count.
+  if (/^[\d.]+$/.test(typedIp) && (typedIp.match(/\d/g) || []).length > 12) typedIp = String(digit);
+  render();
+};
+const typeIpChar = ch => { if (typedIp.length < 253) typedIp = typedIp + ch; render(); };
 
 const ROWS = [
   {name: 'Lights', help: 'Turn the strip on or off.', text: () => config.on ? 'On' : 'Off', change: () => config.on = !config.on},
@@ -138,7 +147,7 @@ const ROWS = [
   {name: 'Lights output', help: 'USB board: an Arduino on the TV\u2019s USB port. WLED: a Wi\u2011Fi strip (ESP8266/ESP32) \u2014 then set its address below.',
     text: () => config.output === 'wled' ? 'WLED (Wi\u2011Fi)' : 'USB board', change: () => config.output = config.output === 'wled' ? 'serial' : 'wled'},
   {name: 'WLED address', ip: true, dim: () => config.output !== 'wled',
-    help: 'Type the WLED\u2019s IP address with the number keys. Right ends an octet: 192, Right, 168, Right, 1, Right, 199. Without Right, type 3 digits per octet with leading zeros: 192168001199 means 192.168.1.199. OK saves it, Left deletes. Port ' + 21324 + ' can be changed in the settings file.',
+    help: 'Type the WLED\u2019s address with the number keys. Right ends an octet: 192, Right, 168, Right, 1, Right, 199. Without Right, type exactly 3 digits per octet with leading zeros: 192168001199 means 192.168.1.199. A hostname such as wled.local also works. OK saves it, Left deletes. Port ' + 21324 + ' can be changed in the settings file.',
     text: () => ipPreview(),
     change: d => { if (d < 0) { if (typedIp) typedIp = typedIp.slice(0, -1); else config.wledIp = ''; } else if (!typedIp.endsWith('.')) typedIp += '.'; render(); },
     ok: () => commitIp()},
@@ -182,7 +191,25 @@ function act(row, direction) {
   if (!row.local) save(setupRow ? '/api/setup' : '/api/config');
   render();
 }
-function save(url) { clearTimeout(saveTimer); saveTimer = setTimeout(() => { saveTimer = 0; post(url || '/api/config', url === '/api/setup' ? setupBody() : config); }, 60); }
+// Saves are debounced per kind, never conflated: cancelling a pending
+// /api/setup save with a /api/config one (or the reverse) would silently
+// drop the cancelled change when the next poll overwrites the local copy.
+// Both kinds flush together, config first: its handler preserves the setup,
+// and if the setup post then rebinds and exits the app, the config change
+// is already saved server-side.
+let pendingConfig = false, pendingSetup = false;
+async function flushSave() {
+  saveTimer = 0;
+  const postConfig = pendingConfig, postSetup = pendingSetup;
+  pendingConfig = pendingSetup = false;
+  if (postConfig) await post('/api/config', config);
+  if (postSetup) await post('/api/setup', setupBody());
+}
+function save(url) {
+  if (url === '/api/setup') pendingSetup = true; else pendingConfig = true;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(flushSave, 60);
+}
 async function post(url, body) {
   saving++;
   try {
@@ -197,7 +224,7 @@ async function poll() {
     const r = await fetch('/api/state');
     if (!r.ok) throw 0;
     const next = await r.json();
-    if (!saving && !saveTimer) { state = next; config = JSON.parse(JSON.stringify(next.config)); }
+    if (!saving && !saveTimer && !pendingConfig && !pendingSetup) { state = next; config = JSON.parse(JSON.stringify(next.config)); }
     else if (state) state.colors = next.colors;
     if (error.startsWith('The Ambi')) error = '';
   } catch { error = 'The Ambilight service is not running'; }
@@ -310,6 +337,8 @@ addEventListener('keydown', event => {
   else if (row && (code === 13 || event.key === ' ' || event.key === 'Enter')) { if (!event.repeat) act(row, 0); }
   else if (config && digit >= 0 && row && row.ip) {
     typeIp(digit);
+  } else if (config && row && row.ip && event.key.length === 1 && /[a-zA-Z0-9.\-]/.test(event.key)) {
+    typeIpChar(event.key); // a hostname typed on a real keyboard
   } else if (config && row && row.side !== undefined && digit >= 0) {
     typed = (Date.now() - typedAt < 2000 ? typed : '') + digit; typedAt = Date.now();
     if (typed.length > 3) typed = String(digit);

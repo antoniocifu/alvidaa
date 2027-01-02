@@ -196,9 +196,30 @@ int main(int argc, char **argv) {
     } else if (strcmp(destination, "-") != 0) {
         unsigned port;
         const char *ip;
+        char ipbuf[64];
         if (ddp) {
-            port = argc > offset + 5 ? number(argv[offset + 5], 1, 65535) : 4048;
-            ip = destination + 6;
+            /* ddp://IP[:PORT]: an explicit PORT argument wins over the
+             * URI port, which wins over the DDP default 4048. Without
+             * splitting the suffix, ddp://192.168.1.9:4048 (the form the
+             * usage text documents) fails inet_pton outright. */
+            const char *host = destination + 6;
+            const char *colon = strchr(host, ':');
+            unsigned uri_port = 4048;
+            if (colon) {
+                size_t hostlen = (size_t)(colon - host);
+                if (hostlen >= sizeof ipbuf) {
+                    fprintf(stderr, "destination must be an IPv4 address, serial:DEVICE, ddp://IP or '-'\n");
+                    free(pixels);
+                    return 2;
+                }
+                memcpy(ipbuf, host, hostlen);
+                ipbuf[hostlen] = '\0';
+                uri_port = number(colon + 1, 1, 65535);
+                ip = ipbuf;
+            } else {
+                ip = host;
+            }
+            port = argc > offset + 5 ? number(argv[offset + 5], 1, 65535) : uri_port;
         } else {
             port = argc > offset + 5 ? number(argv[offset + 5], 1, 65535) : 21324;
             ip = destination;

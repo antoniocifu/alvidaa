@@ -3,9 +3,17 @@
 cd /APPS/tiles/ambilight || exit 1
 B=/var/local/tvtools/busybox
 LOG=/tmp/alvidaa-ambilight.log
-if [ -f "$LOG" ] && [ "$("$B" wc -c < "$LOG")" -ge 65536 ]; then "$B" mv -f "$LOG" "$LOG.previous"; fi
-CAP=./hui-capture; ARGS="--auto"
-[ -x "$CAP" ] || { CAP=./hui-capabilities; ARGS=""; }
+if [ -f "$LOG" ] && [ "$("$B" wc -c < "$LOG" 2>/dev/null || echo 0)" -ge 65536 ]; then "$B" mv -f "$LOG" "$LOG.previous"; fi
 # --auto exists only in hui-capture; hui-capabilities rejects unknown args
-# with a usage exit, so the fallback must not pass it.
+# with a usage exit, so the fallback must not pass it. With neither binary
+# present, say so in the log and exit: pointing the app at a nonexistent
+# program would just make it retry an exec failure once a second.
+if [ -x ./hui-capture ]; then
+    CAP=./hui-capture; ARGS="--auto"
+elif [ -x ./hui-capabilities ]; then
+    CAP=./hui-capabilities; ARGS=""
+else
+    echo "ambilight: no capture binary (hui-capture or hui-capabilities) in $PWD" >> "$LOG"
+    exit 1
+fi
 exec ./ambilight-app --capture "$CAP" --capture-args "$ARGS" 2>> "$LOG"
